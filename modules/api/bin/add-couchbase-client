@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Add the couchbase-client library as an editable dependency
+
+set -e
+
+# Change to the api directory
+cd "$(dirname "$0")/.."
+
+# Detect OS for sed compatibility
+if [[ "$OSTYPE" == "darwin"* ]]; then
+    SED_INPLACE=(sed -i '')
+else
+    SED_INPLACE=(sed -i)
+fi
+
+echo "📦 Adding couchbase-client library as editable dependency..."
+
+$(dirname "$0")/uv add --editable ../lib/py/couchbase-client
+
+# config with env vars
+# init and deinit client
+
+echo "✅ Couchbase client library added successfully!"
+
+# Add Couchbase environment variables to polytope.yml if they don't exist
+echo ""
+echo "📝 Adding Couchbase environment variables to polytope.yml..."
+
+# Check if COUCHBASE_HOST already exists in the env section
+if ! grep -q "COUCHBASE_HOST" polytope.yml; then
+    # Find the line with "env:" and add Couchbase env vars after the last env var
+    # We'll insert after TEMPORAL_TASK_QUEUE or the last env var we find
+    if grep -q "TEMPORAL_TASK_QUEUE" polytope.yml; then
+        "${SED_INPLACE[@]}" "/TEMPORAL_TASK_QUEUE/a\\
+\\
+            - { name: COUCHBASE_HOST, value: couchbase }\\
+            - { name: COUCHBASE_USERNAME, value: user }\\
+            - { name: COUCHBASE_PASSWORD, value: password }\\
+            - { name: COUCHBASE_BUCKET, value: default }\\
+            - { name: COUCHBASE_PROTOCOL, value: couchbase }
+" polytope.yml
+    else
+        # If TEMPORAL_TASK_QUEUE doesn't exist, add after LOG_LEVEL or another env var
+        "${SED_INPLACE[@]}" "/LOG_LEVEL/a\\
+\\
+            - { name: COUCHBASE_HOST, value: couchbase }\\
+            - { name: COUCHBASE_USERNAME, value: user }\\
+            - { name: COUCHBASE_PASSWORD, value: password }\\
+            - { name: COUCHBASE_BUCKET, value: default }\\
+            - { name: COUCHBASE_PROTOCOL, value: couchbase }
+" polytope.yml
+    fi
+    echo "✅ Added Couchbase environment variables to polytope.yml"
+else
+    echo "ℹ️  Couchbase environment variables already exist in polytope.yml"
+fi
+
+# Add the add-couchbase-collection tool to polytope.yml if it doesn't already exist
+if ! grep -q "api-add-couchbase-collection:" polytope.yml; then
+    echo ""
+    echo "📝 Adding add-couchbase-collection tool to polytope.yml..."
+    
+    cat >> polytope.yml << 'EOF'
+
+  api-add-couchbase-collection:
+    info: Scaffold a new Python script and add it to pyproject.toml. Run this to create test scripts for your agents!
+    params:
+      - id: name
+        info: Scaffolds a new Couchbase collection with CRUD operations, Pydantic models, and automatic integration.
+        type: str
+    run:
+      - tool: api
+        args:
+          id: api-add-couchbase-collection
+          restart-policy: never
+          cmd: ./bin/add-couchbase-collection {pt.param name}
+          create: always
+EOF
+    
+    echo "✅ Added add-couchbase-collection tool to polytope.yml"
+fi
+
+# Create the Couchbase configuration file
+echo ""
+echo "📝 Creating Couchbase configuration file..."
+
+# Create the couchbase.py configuration file
+cat > src/backend/conf/couchbase.py << 'EOF'
+from pydantic import BaseModel
+
+from ..utils import auth, env, log
+from ..utils.env import EnvVarSpec
+
+from couchbase_client import CouchbaseConf
+
+#### Env Vars ####
+
+COUCHBASE_HOST = EnvVarSpec(
+    id="COUCHBASE_HOST",
+    default="couchbase"
+)
+
+COUCHBASE_USERNAME = EnvVarSpec(
+    id="COUCHBASE_USERNAME",
+    default="user"
+)
+
+COUCHBASE_PASSWORD = EnvVarSpec(
+    id="COUCHBASE_PASSWORD",
+    default="password",
+    is_secret=True
+)
+
+COUCHBASE_BUCKET = EnvVarSpec(
+    id="COUCHBASE_BUCKET",
+    default="main"
+)
+
+COUCHBASE_PROTOCOL = EnvVarSpec(
+    id="COUCHBASE_PROTOCOL",
+    default="couchbase"
+)
+
+VALIDATED_ENV_VARS = [
+    COUCHBASE_HOST,
+    COUCHBASE_USERNAME,
+    COUCHBASE_PASSWORD,
+    COUCHBASE_BUCKET,
+    COUCHBASE_PROTOCOL
+]
+
+
+#### Getters ####
+
+def get_couchbase_conf():
+    """Get Couchbase connection configuration."""
+    return CouchbaseConf(
+        host=env.parse(COUCHBASE_HOST),
+        username=env.parse(COUCHBASE_USERNAME),
+        password=env.parse(COUCHBASE_PASSWORD),
+        bucket=env.parse(COUCHBASE_BUCKET),
+        protocol=env.parse(COUCHBASE_PROTOCOL),
+    )
+EOF
+
+echo "✅ Created src/backend/conf/couchbase.py"
+
+# Create the init directory if it doesn't exist
+mkdir -p src/backend/init
+
+# Create the __init__.py file for the init module if it doesn't exist
+if [ ! -f src/backend/init/__init__.py ]; then
+    touch src/backend/init/__init__.py
+    echo "✅ Created src/backend/init/__init__.py"
+fi
+
+# Create the couchbase init file
+echo ""
+echo "📝 Creating Couchbase initialization file..."
+
+cat > src/backend/init/couchbase.py << 'EOF'
+from fastapi import FastAPI
+
+from couchbase_client import CouchbaseClient
+
+from ..conf.couchbase import get_couchbase_conf
+from ..utils.log import get_logger
+
+logger = get_logger(__name__)
+
+async def init(app: FastAPI):
+    """Initialize Couchbase client and collections."""
+    logger.info("Initializing Couchbase client...")
+    couchbase_config = get_couchbase_conf()
+    app.state.couchbase_client = CouchbaseClient(couchbase_config)
+    await app.state.couchbase_client.init_connection()
+    logger.info("Couchbase client connected successfully")
+
+    # Initialize collections if they exist
+    try:
+        from ..couchbase.collections import COLLECTIONS
+        logger.info(f"Initializing {len(COLLECTIONS)} Couchbase collection(s)...")
+        for Collection in COLLECTIONS:
+            await Collection(app.state.couchbase_client).initialize()
+        logger.info("All Couchbase collections initialized successfully")
+    except ImportError:
+        # No collections module yet, that's fine
+        logger.info("No Couchbase collections found. You can add collections using the add-couchbase-collection tool.")
+
+async def deinit(app: FastAPI):
+    """Close Couchbase client connection."""
+    logger.info("Closing Couchbase client connection...")
+    await app.state.couchbase_client.close()
+    logger.info("Couchbase client connection closed")
+EOF
+
+echo "✅ Created src/backend/init/couchbase.py"
+
+# Update the main conf/__init__.py file to import couchbase configuration
+echo ""
+echo "📝 Updating src/backend/conf/__init__.py to include Couchbase configuration..."
+
+# Add import at the top of the file (after the existing imports)
+if ! grep -q "from . import couchbase" src/backend/conf/__init__.py; then
+    # Add the import after the line with "from ..utils.env import EnvVarSpec"
+    "${SED_INPLACE[@]}" '/from \.\.utils\.env import EnvVarSpec/a\
+from . import couchbase
+' src/backend/conf/__init__.py
+    echo "✅ Added couchbase import to conf/__init__.py"
+else
+    echo "ℹ️  Couchbase import already exists in conf/__init__.py"
+fi
+
+# Add VALIDATED_ENV_VARS.extend(couchbase.VALIDATED_ENV_VARS) after the initial VALIDATED_ENV_VARS definition
+if ! grep -q "VALIDATED_ENV_VARS.extend(couchbase.VALIDATED_ENV_VARS)" src/backend/conf/__init__.py; then
+    # Find the closing bracket of VALIDATED_ENV_VARS and add the extend statement after it
+    "${SED_INPLACE[@]}" '/^VALIDATED_ENV_VARS = \[/,/^\]/{
+        /^\]/a\
+\
+VALIDATED_ENV_VARS.extend(couchbase.VALIDATED_ENV_VARS)
+    }' src/backend/conf/__init__.py
+    echo "✅ Added VALIDATED_ENV_VARS.extend(couchbase.VALIDATED_ENV_VARS) to conf/__init__.py"
+else
+    echo "ℹ️  VALIDATED_ENV_VARS extension already exists in conf/__init__.py"
+fi
+
+# Note: Couchbase initialization is handled dynamically in main.py
+# The import happens within try/except blocks to allow graceful handling
+# when Couchbase is not yet configured
+
+# Add the Couchbase initialization to main.py lifespan
+echo ""
+echo "📝 Adding Couchbase initialization to main.py..."
+
+# Check if Couchbase initialization already exists in main.py
+if ! grep -q "await couchbase.init(app)" src/backend/main.py; then
+    # Find the yield statement in the lifespan function and add Couchbase init before it
+    "${SED_INPLACE[@]}" '/^[[:space:]]*yield/i\
+\
+    # Initialize Couchbase client if configured\
+    try:\
+        from .init import couchbase\
+        await couchbase.init(app)\
+    except ImportError:\
+        # Couchbase not configured yet\
+        pass
+' src/backend/main.py
+else
+    echo "ℹ️  Couchbase initialization already exists in main.py"
+fi
+
+# Add the Couchbase cleanup to main.py lifespan
+echo ""
+echo "📝 Adding Couchbase cleanup to main.py..."
+
+# Check if Couchbase cleanup already exists in main.py
+if ! grep -q "await couchbase.deinit(app)" src/backend/main.py; then
+    # Add cleanup after yield in the lifespan function, before other cleanups
+    "${SED_INPLACE[@]}" '/^[[:space:]]*yield/a\
+\
+    # Clean up Couchbase client if configured\
+    if hasattr(app.state, "couchbase_client"):\
+        try:\
+            from .init import couchbase\
+            await couchbase.deinit(app)\
+        except Exception as e:\
+            logger.warning(f"Error cleaning up Couchbase: {e}")
+' src/backend/main.py
+    echo "✅ Added Couchbase cleanup to main.py lifespan"
+else
+    echo "ℹ️  Couchbase cleanup already exists in main.py"
+fi
+
+echo ""
+echo "✅ Couchbase client setup complete!"
+echo ""
+echo "You can now:"
+echo "  1. Import and use the Couchbase client in your code:"
+echo "     from couchbase_client import CouchbaseClient"
+echo "  2. The initialization is handled automatically in src/backend/init/couchbase.py"
+echo "  3. Add new collections using the Polytope tool: pt api-add-couchbase-collection <collection-name>"
